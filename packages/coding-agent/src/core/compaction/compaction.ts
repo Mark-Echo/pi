@@ -793,11 +793,20 @@ function findProjectedCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	allowShorterTail: boolean,
 ): CutPointResult {
 	const cutPoints: number[] = [];
+	let firstSummarizableIndex = endIndex;
 	for (let i = startIndex; i < endIndex; i++) {
 		const entry = entries[i];
 		if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) cutPoints.push(i);
+		if (
+			allowShorterTail &&
+			firstSummarizableIndex === endIndex &&
+			getMessagesFromProjectedEntryForCompaction(entry).length > 0
+		) {
+			firstSummarizableIndex = i;
+		}
 	}
 	if (cutPoints.length === 0) {
 		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
@@ -844,6 +853,12 @@ function findProjectedCutPoint(
 		);
 	if (isRecoveryOmissionSuffix) cutIndex++;
 
+	// Provider usage can exhaust the window even when every entry fits the estimated tail.
+	// Keep as much history as possible while still giving the summarizer a nonempty prefix.
+	if (allowShorterTail && cutIndex <= firstSummarizableIndex) {
+		cutIndex = cutPoints.find((candidate) => candidate > firstSummarizableIndex) ?? cutIndex;
+	}
+
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
 		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) break;
@@ -861,6 +876,7 @@ function findProjectedCutPoint(
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	options?: { allowShorterTail?: boolean },
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -884,7 +900,13 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = projectedEntries.length;
 	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
-	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		boundaryEnd,
+		settings.keepRecentTokens,
+		options?.allowShorterTail === true,
+	);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
 	if (!firstKeptEntry?.id) return undefined;

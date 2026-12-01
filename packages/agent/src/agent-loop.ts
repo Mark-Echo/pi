@@ -15,6 +15,7 @@ import {
 	type SystemMessage,
 	type ToolResultMessage,
 	type ToolStateChanges,
+	type TranscriptContext,
 	toToolDeclaration,
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
@@ -230,6 +231,7 @@ async function runLoop(
 					context: currentContext,
 					model: config.model,
 					thinkingLevel: config.reasoning ?? "off",
+					buildProviderContext: (context) => buildProviderContext(context, config, signal),
 				},
 				signal,
 			);
@@ -248,7 +250,16 @@ async function runLoop(
 			}
 
 			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const providerContext =
+				requestUpdate?.providerContext ?? (await buildProviderContext(currentContext, config, signal));
+			const message = await streamAssistantResponse(
+				currentContext,
+				providerContext,
+				config,
+				signal,
+				emit,
+				streamFunction,
+			);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -383,33 +394,31 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
-/**
- * Stream an assistant response from the LLM.
- * This is where AgentMessage[] gets transformed to Message[] for the LLM.
- */
+/** Apply the context transform and build the transcript sent to the provider. */
+async function buildProviderContext(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+): Promise<TranscriptContext> {
+	const messages = config.transformContext
+		? await config.transformContext(context.messages, signal)
+		: context.messages;
+	return normalizeContext({ messages: await config.convertToLlm(messages) });
+}
+
 async function streamAssistantResponse(
 	context: AgentContext,
+	providerContext: TranscriptContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
-	}
-
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
-
-	const llmContext = normalizeContext({ messages: llmMessages });
-
 	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	const response = await streamFunction(config.model, llmContext, {
+	const response = await streamFunction(config.model, providerContext, {
 		...config,
 		apiKey: resolvedApiKey,
 		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),

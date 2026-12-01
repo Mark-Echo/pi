@@ -32,7 +32,14 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	normalizeContext,
+	retryDelayMs,
+} from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -42,6 +49,7 @@ import type {
 	SystemMessage,
 	TextContent,
 	ToolResultMessage,
+	TranscriptContext,
 	Usage,
 	UserMessage,
 } from "@earendil-works/pi-ai/compat";
@@ -896,37 +904,72 @@ export class AgentSession {
 				return { previous, context: previous?.context ?? canonicalContext, projection };
 			};
 			let { previous, context, projection } = await prepare();
-			const model = previous?.model ?? this.agent.state.model;
-			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			let model = previous?.model ?? this.agent.state.model;
+			let thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
 			// start a turn; extension messages can follow them, e.g. from before_agent_start.
-			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
-			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
-			const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
-			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
-				reason: failed ? "retry" : userTurn ? "user" : "continuation",
-				thinkingLevel,
-				signal,
-				failed,
-				state,
-			});
-			if (route.state !== undefined && route.state !== state) {
-				const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
-				const entry = this.sessionManager.getEntry(
-					this.sessionManager.appendCustomEntry(VIRTUAL_MODEL_STATE_ENTRY, data),
+			if (isVirtualModel(model)) {
+				const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
+				const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
+				const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
+				const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
+					reason: failed ? "retry" : userTurn ? "user" : "continuation",
+					thinkingLevel,
+					signal,
+					failed,
+					state,
+				});
+				if (route.state !== undefined && route.state !== state) {
+					const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
+					const entry = this.sessionManager.getEntry(
+						this.sessionManager.appendCustomEntry(VIRTUAL_MODEL_STATE_ENTRY, data),
+					);
+					if (entry) this._emit({ type: "entry_appended", entry });
+				}
+				// The route stands after compaction. The router already decided this request.
+				model = route.model;
+				thinkingLevel = route.thinkingLevel;
+				if (this._exceedsCompactionThreshold(model, projection)) {
+					await this._runAutoCompaction("threshold", false);
+					({ previous, context, projection } = await prepare());
+				}
+			}
+
+			const { maxTokens } = model;
+			// Compaction cannot restore an output budget that does not fit even with an empty request.
+			if (
+				maxTokens <= 1 ||
+				!this.settingsManager.getCompactionSettings(this.model).enabled ||
+				clampMaxTokensToContext(model, normalizeContext({ messages: [] }), maxTokens) < maxTokens
+			) {
+				return { ...previous, context, model, thinkingLevel };
+			}
+
+			let providerContext = previous?.providerContext ?? (await request.buildProviderContext(context));
+			const hasOutputRoom = (transcript: TranscriptContext) =>
+				clampMaxTokensToContext(model, transcript, maxTokens) >= maxTokens;
+			if (!hasOutputRoom(providerContext)) {
+				// The configured tail can cover the entire transcript even when provider usage
+				// is already high. Leave room for the summary and the next tool result.
+				const keepRecentTokens = Math.floor(
+					Math.min(estimateMessagesTokens(projection.messages), model.contextWindow - maxTokens) / 2,
 				);
-				if (entry) this._emit({ type: "entry_appended", entry });
+				const leafId = this.sessionManager.getLeafId();
+				await this._runAutoCompaction("threshold", false, keepRecentTokens);
+				signal?.throwIfAborted();
+				if (this.sessionManager.getLeafId() !== leafId) {
+					({ previous, context } = await prepare());
+					providerContext = previous?.providerContext ?? (await request.buildProviderContext(context));
+				}
+				if (!hasOutputRoom(providerContext)) {
+					throw new Error(
+						"There is too little room for the model to respond. Shorten the input or switch to a model with a larger context window.",
+					);
+				}
 			}
-			// The route stands: the router already decided this request. The state entry does not change
-			// the projection.
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
-				await this._runAutoCompaction("threshold", false);
-				({ previous, context } = await prepare());
-			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return { ...previous, context, model, thinkingLevel, providerContext };
 		};
 	}
 
@@ -3310,9 +3353,14 @@ export class AgentSession {
 	 *
 	 * @param reason Automatic trigger selected by `_checkCompaction()`
 	 * @param willRetry Whether to continue the interrupted turn after overflow compaction
+	 * @param keepRecentTokens Upper bound on the retained history when the next request needs more room
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		keepRecentTokens?: number,
+	): Promise<boolean> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -3326,7 +3374,13 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(
+				pathEntries,
+				keepRecentTokens === undefined
+					? settings
+					: { ...settings, keepRecentTokens: Math.min(settings.keepRecentTokens, keepRecentTokens) },
+				{ allowShorterTail: keepRecentTokens !== undefined },
+			);
 			if (!preparation) {
 				return false;
 			}

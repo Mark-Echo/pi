@@ -174,10 +174,15 @@ export interface PrepareRequestContext {
 	context: AgentContext;
 	model: Model<any>;
 	thinkingLevel: ThinkingLevel;
+	/** Apply the loop's context transform and conversion to a candidate request. */
+	buildProviderContext: (context: AgentContext) => Promise<TranscriptContext>;
 }
 
 /** Replacement runtime state for the provider request being prepared. */
-export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
+export interface AgentRequestUpdate extends Omit<AgentLoopTurnUpdate, "messages"> {
+	/** Provider context already built for this request. The loop sends it without transforming it again. */
+	providerContext?: TranscriptContext;
+}
 
 /**
  * Called immediately before every conversational provider request, including the first.
