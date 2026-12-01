@@ -400,6 +400,8 @@ export interface SimpleStreamOptions extends StreamOptions {
 	/** Provider-neutral tool selection for simple requests. When omitted, adapters use provider-specific behavior. */
 	toolChoice?: ToolChoice;
 	reasoning?: ThinkingLevel;
+	/** 将 maxTokens 作为含思考 Token 的总上限。适用于默认额外增加思考预算的适配器。 */
+	maxTokensIncludesReasoning?: boolean;
 	/** Ask a capable provider to return a durable handle and continue the request asynchronously. */
 	deferred?: boolean | { window?: "15m" | "1h" | "24h" };
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -902,6 +904,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	/** Prompt cache lifetimes per retention tier. Unset when the provider's cache behavior is unknown. */
 	promptCache?: ModelPromptCache;
 	contextWindow: number;
+	/** 端点或思考模式独立于上下文窗口的最大输入 Token 数。 */
+	maxInputTokens?: number;
 	maxTokens: number;
 	/** Default sampling parameters for this model. See {@link StreamOptions.samplingParams}; per-request keys override these. */
 	samplingParams?: SamplingParams;

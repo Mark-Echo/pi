@@ -394,16 +394,22 @@ async function streamAssistantResponse(
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
+	const project = async (messages: AgentMessage[]) => {
+		const transformed = config.transformContext ? await config.transformContext(messages, signal) : messages;
+		return normalizeContext({ messages: await config.convertToLlm(transformed) });
+	};
+	let llmContext = await project(context.messages);
+	if (config.prepareModelContext) {
+		llmContext = await config.prepareModelContext(
+			config.model,
+			llmContext,
+			async (messages, options) => {
+				if (!options?.preview) context.messages = messages;
+				return await project(messages);
+			},
+			signal,
+		);
 	}
-
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
-
-	const llmContext = normalizeContext({ messages: llmMessages });
 
 	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =

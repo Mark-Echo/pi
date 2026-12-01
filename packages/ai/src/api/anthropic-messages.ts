@@ -68,7 +68,13 @@ import {
 	type UnsupportedStrictSchemaKeywordCheck,
 } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
-import { adjustMaxTokensForThinking, buildBaseOptions, clampMaxTokensToContext } from "./simple-options.ts";
+import {
+	adjustMaxTokensForThinking,
+	buildBaseOptions,
+	clampMaxTokensToContext,
+	clampThinkingBudgetToAnswerRoom,
+	thinkingBudgetForLevel,
+} from "./simple-options.ts";
 import {
 	hasExceededStrictToolLimits,
 	isStrictToolLimitErrorMessage,
@@ -1088,6 +1094,8 @@ function mapThinkingLevelToEffort(
 	}
 }
 
+const MIN_ANTHROPIC_THINKING_TOKENS = 1024;
+
 export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOptions> = (
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
@@ -1119,8 +1127,18 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 		} satisfies AnthropicOptions);
 	}
 
-	// Undefined means the caller did not request an output cap; let the helper use the model cap.
-	// Do not coerce to 0 here, or the thinking budget would become the entire max_tokens value.
+	if (options.maxTokensIncludesReasoning) {
+		const thinkingBudgetTokens = clampThinkingBudgetToAnswerRoom(
+			thinkingBudgetForLevel(options.reasoning, options.thinkingBudgets),
+			base.maxTokens,
+		);
+		return stream(model, context, {
+			...base,
+			thinkingEnabled: thinkingBudgetTokens >= MIN_ANTHROPIC_THINKING_TOKENS,
+			thinkingBudgetTokens,
+		} satisfies AnthropicOptions);
+	}
+
 	const adjusted = adjustMaxTokensForThinking(
 		base.maxTokens,
 		model.maxTokens,
@@ -1134,7 +1152,7 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 		...base,
 		maxTokens,
 		thinkingEnabled: true,
-		thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
+		thinkingBudgetTokens: clampThinkingBudgetToAnswerRoom(adjusted.thinkingBudget, maxTokens),
 	} satisfies AnthropicOptions);
 };
 
@@ -1453,7 +1471,7 @@ function buildParams(
 			// Budget-based thinking for older models
 			params.thinking = {
 				type: "enabled",
-				budget_tokens: options.thinkingBudgetTokens || 1024,
+				budget_tokens: options.thinkingBudgetTokens || MIN_ANTHROPIC_THINKING_TOKENS,
 				display,
 			};
 		}

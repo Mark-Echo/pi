@@ -98,7 +98,8 @@ const TOOL_RESULT_MAX_CHARS = 2000;
  * Truncate text to a maximum character length for summarization.
  * Keeps the beginning and appends a truncation marker.
  */
-function truncateForSummary(text: string, maxChars: number): string {
+export function truncateToolResult(text: string): string {
+	const maxChars = TOOL_RESULT_MAX_CHARS;
 	if (text.length <= maxChars) return text;
 	const truncatedChars = text.length - maxChars;
 	return `${sliceHead(text, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
@@ -147,7 +148,7 @@ export function serializeConversation(messages: Message[]): string {
 		} else if (msg.role === "toolResult") {
 			const content = contentText(msg.content, "");
 			if (content) {
-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
+				parts.push(`[Tool result]: ${truncateToolResult(content)}`);
 			}
 		}
 	}

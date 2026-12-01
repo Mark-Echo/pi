@@ -24,6 +24,14 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import {
+	contextOutputRoom,
+	estimateRequestContext,
+	estimateRequestMessage,
+	estimateTextTokens,
+	estimateTextTokensFromCharacters,
+	type HistoryCalibration,
+} from "@earendil-works/pi-ai/utils/estimate";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
@@ -223,6 +231,36 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 	};
 }
 
+function latestUsageInvalidationIndex(branchEntries: SessionEntry[]): number {
+	return branchEntries.findLastIndex((entry) => entry.type === "context_edit" || entry.type === "compaction");
+}
+
+/** 从本次请求的投影移除已失效的用量。原始会话消息仍保留完整计量。 */
+export function projectRequestMessages(projection: SessionProjection, branchEntries: SessionEntry[]): AgentMessage[] {
+	const invalidationIndex = latestUsageInvalidationIndex(branchEntries);
+	if (invalidationIndex < 0) return projection.messages;
+
+	const currentEntryIds = new Set(branchEntries.slice(invalidationIndex + 1).map((entry) => entry.id));
+	return projection.entries.flatMap(({ sourceEntry, messages }) =>
+		!currentEntryIds.has(sourceEntry.id)
+			? messages.map((message): AgentMessage => {
+					if (message.role !== "assistant") return message;
+					return {
+						...message,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					};
+				})
+			: messages,
+	);
+}
+
 /** Estimate projected context without trusting usage captured before a later edit or compaction. */
 export function estimateProjectedContextTokens(
 	projection: SessionProjection,
@@ -242,15 +280,7 @@ export function estimateProjectedContextTokens(
 		}
 
 		const usageEntryIndex = usageEntryId ? branchEntries.findIndex((entry) => entry.id === usageEntryId) : -1;
-		let latestInvalidatingEntryIndex = -1;
-		for (let i = branchEntries.length - 1; i >= 0; i--) {
-			const entry = branchEntries[i];
-			if (entry.type === "context_edit" || entry.type === "compaction") {
-				latestInvalidatingEntryIndex = i;
-				break;
-			}
-		}
-		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
+		if (usageEntryIndex > latestUsageInvalidationIndex(branchEntries)) return estimate;
 	}
 
 	const currentSystem = getCurrentSystemMessage(projection.messages);
@@ -625,6 +655,12 @@ export async function completeSummarization(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 ): Promise<AssistantMessage> {
+	if (
+		options.maxTokens !== undefined &&
+		contextOutputRoom(model, estimateRequestContext(context, model).tokens) < options.maxTokens
+	) {
+		throw new Error("Compaction input exceeds the summary request budget");
+	}
 	// Avoid cache writes for one-off summaries. Reuse caller-supplied routing when available;
 	// callers without a session ID, including branch summaries, receive a fresh routing ID.
 	const requestOptions: SimpleStreamOptions = {
@@ -694,6 +730,19 @@ function buildSummarizationContext(promptText: string): TranscriptContext {
 	});
 }
 
+function buildHistorySummaryPrompt(
+	conversationText: string,
+	previousSummary?: string,
+	customInstructions?: string,
+): string {
+	let prompt = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (previousSummary) {
+		prompt += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
+	}
+	prompt += previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	return customInstructions ? `${prompt}\n\nAdditional focus: ${customInstructions}` : prompt;
+}
+
 /** Generate or update a conversation summary and return its provider usage. */
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
@@ -711,26 +760,19 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	maxTokens?: number,
 ): Promise<{ text: string; usage: Usage }> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
 	const llmMessages = convertToLlm(currentMessages);
 	const conversationText = serializeConversation(llmMessages);
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
+	const promptText = buildHistorySummaryPrompt(conversationText, previousSummary, customInstructions);
 
 	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+	if (maxTokens !== undefined) {
+		completionOptions.maxTokens = maxTokens;
+		completionOptions.maxTokensIncludesReasoning = true;
+	}
 
 	const response = await completeSummarization(
 		model,
@@ -750,6 +792,7 @@ export async function generateSummaryWithUsage(
 	}
 
 	const textContent = contentText(response.content);
+	if (maxTokens !== undefined && !textContent.trim()) throw new Error("Summarization returned an empty summary");
 
 	return { text: textContent, usage: response.usage };
 }
@@ -759,6 +802,8 @@ export async function generateSummaryWithUsage(
 // ============================================================================
 
 export interface CompactionPreparation {
+	/** 请求前自动压缩的摘要输出预算。 */
+	summaryOutputTokens?: number;
 	/** UUID of first entry to keep */
 	firstKeptEntryId: string;
 	/** Messages that will be summarized and discarded */
@@ -788,16 +833,89 @@ function findProjectedTurnStartIndex(entries: ProjectedSessionEntry[], entryInde
 	return -1;
 }
 
+/** 逐项累计实际摘要序列化长度，使用同一套提示词计算每个候选的输入额度。 */
+function fitSummaryCutPoint(
+	entries: ProjectedSessionEntry[],
+	startIndex: number,
+	cutPoints: number[],
+	cutIndex: number,
+	inputLimit: number,
+	previousSummary?: string,
+): number {
+	const systemTokens = estimateTextTokens(SUMMARIZATION_SYSTEM_PROMPT);
+	const historyFrameLength = buildHistorySummaryPrompt("", previousSummary).length;
+	const prefixFrameLength = buildTurnPrefixSummaryPrompt("").length;
+	const fits = (length: number) => systemTokens + estimateTextTokensFromCharacters(length) <= inputLimit;
+	const joinLengths = (left: number, right: number) => left + right + (left > 0 && right > 0 ? "\n\n".length : 0);
+	const targets = new Set(cutPoints);
+	let selected = cutPoints[0];
+	let historyLength = 0;
+	let turnPrefixLength = 0;
+	let hasTurnStart = false;
+
+	for (let i = startIndex; i <= cutIndex; i++) {
+		const entry = entries[i];
+		const startsTurn = isProjectedTurnStart(entry);
+		if (targets.has(i)) {
+			const splitTurn = !startsTurn && hasTurnStart;
+			const historyChars = splitTurn ? historyLength : joinLengths(historyLength, turnPrefixLength);
+			const historyFits = historyChars === 0 || fits(historyFrameLength + historyChars);
+			if (historyFits && (!splitTurn || fits(prefixFrameLength + turnPrefixLength))) selected = i;
+		}
+		if (startsTurn) {
+			historyLength = joinLengths(historyLength, turnPrefixLength);
+			turnPrefixLength = 0;
+			hasTurnStart = true;
+		}
+		if (i === cutIndex) break;
+		const serialized = serializeConversation(convertToLlm(getMessagesFromProjectedEntryForCompaction(entry)));
+		turnPrefixLength = joinLengths(turnPrefixLength, serialized.length);
+	}
+	return selected;
+}
+
 function findProjectedCutPoint(
 	entries: ProjectedSessionEntry[],
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	requestBudget?: RequestCompactionBudget,
+	previousSummary?: string,
 ): CutPointResult {
+	const toolEnds = new Map<string, number>();
+	for (let i = startIndex; i < endIndex; i++) {
+		for (const message of entries[i].messages) {
+			if (message.role === "toolResult") toolEnds.set(message.toolCallId, i);
+		}
+	}
 	const cutPoints: number[] = [];
+	let latestToolEnd = -1;
+	let newestUser = endIndex - 1;
+	if (requestBudget) {
+		// 原样保留最近的用户目标，工具结果才能按当前请求继续处理。
+		const lastUser = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "user"));
+		const lastTurnStart = lastUser >= startIndex ? lastUser : entries.findLastIndex(isProjectedTurnStart);
+		if (lastTurnStart >= startIndex) newestUser = lastTurnStart;
+	}
 	for (let i = startIndex; i < endIndex; i++) {
 		const entry = entries[i];
-		if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) cutPoints.push(i);
+		if (
+			i <= newestUser &&
+			i > latestToolEnd &&
+			entry.sourceEntry.type !== "compaction" &&
+			entry.messages.some(isCutPointMessage)
+		) {
+			cutPoints.push(i);
+		}
+		for (const message of entry.messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type === "toolCall") {
+					const toolEnd = toolEnds.get(block.id);
+					latestToolEnd = Math.max(latestToolEnd, toolEnd ?? (requestBudget ? endIndex : -1));
+				}
+			}
+		}
 	}
 	if (cutPoints.length === 0) {
 		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
@@ -806,15 +924,37 @@ function findProjectedCutPoint(
 	let accumulatedTokens = 0;
 	let exceededBudget = false;
 	let cutIndex = cutPoints[0];
+	const messageTokens = (entry: ProjectedSessionEntry): number =>
+		requestBudget
+			? convertToLlm(entry.messages).reduce(
+					(sum, message) =>
+						sum + (message.role === "system" ? 0 : estimateRequestMessage(message, requestBudget.calibration)),
+					0,
+				)
+			: entry.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
 	for (let i = endIndex - 1; i >= startIndex; i--) {
-		const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
-		if (messageTokens === 0) continue;
-		accumulatedTokens += messageTokens;
+		const entryTokens = messageTokens(entries[i]);
+		if (entryTokens === 0) continue;
+		accumulatedTokens += entryTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
 			exceededBudget = true;
 			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
 			break;
 		}
+	}
+	if (requestBudget && cutIndex === cutPoints[0] && cutPoints.length > 1) {
+		// 模型已达到压缩条件时，给摘要至少腾出一个有效消息组。
+		cutIndex = cutPoints[1];
+	}
+	if (requestBudget) {
+		cutIndex = fitSummaryCutPoint(
+			entries,
+			startIndex,
+			cutPoints,
+			cutIndex,
+			requestBudget.summaryInputLimit,
+			previousSummary,
+		);
 	}
 
 	// A recovery attempt and its omission edits are context-invisible after the last
@@ -833,6 +973,7 @@ function findProjectedCutPoint(
 			!omittedSuffixIds.has(entry.sourceEntry.targetId),
 	);
 	const isRecoveryOmissionSuffix =
+		!requestBudget &&
 		exceededBudget &&
 		!hasExternalReplacement &&
 		suffix.some(
@@ -858,11 +999,22 @@ function findProjectedCutPoint(
 	};
 }
 
+export interface RequestCompactionBudget {
+	/** 使用与触发条件相同的估算选择保留范围。 */
+	tokensBefore: number;
+	/** 可原样发送的历史粗估上限，固定指令和工具定义已扣除。 */
+	keepRecentTokens: number;
+	summaryOutputTokens: number;
+	summaryInputLimit: number;
+	calibration?: HistoryCalibration;
+}
+
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	requestBudget?: RequestCompactionBudget,
 ): CompactionPreparation | undefined {
-	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+	if (!requestBudget && pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
 	}
 
@@ -883,8 +1035,15 @@ export function prepareCompaction(
 		boundaryStart = prevCompactionIndex + 1;
 	}
 	const boundaryEnd = projectedEntries.length;
-	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
-	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const tokensBefore = requestBudget?.tokensBefore ?? estimateProjectedContextTokens(projection, pathEntries).tokens;
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		boundaryEnd,
+		requestBudget?.keepRecentTokens ?? settings.keepRecentTokens,
+		requestBudget,
+		previousSummary,
+	);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
 	if (!firstKeptEntry?.id) return undefined;
@@ -913,6 +1072,7 @@ export function prepareCompaction(
 	}
 
 	return {
+		...(requestBudget ? { summaryOutputTokens: requestBudget.summaryOutputTokens } : {}),
 		firstKeptEntryId,
 		messagesToSummarize,
 		turnPrefixMessages,
@@ -942,6 +1102,11 @@ Create a concise checkpoint of the user's request and the progress shown above. 
 - [Information from these messages needed to understand the later work]
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.`;
+
+function buildTurnPrefixSummaryPrompt(conversationText: string, customInstructions?: string): string {
+	const prompt = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	return customInstructions ? `${prompt}\n\nAdditional focus: ${customInstructions}` : prompt;
+}
 
 /**
  * Generate summaries for compaction using prepared data.
@@ -973,6 +1138,7 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		fileOps,
+		summaryOutputTokens,
 	} = preparation;
 
 	// Generate summaries and merge into one
@@ -998,6 +1164,7 @@ export async function compact(
 				retry,
 				callbacks,
 				sessionId,
+				summaryOutputTokens,
 			);
 			historyText = historyResult.text;
 			historyUsage = historyResult.usage;
@@ -1015,6 +1182,7 @@ export async function compact(
 			callbacks,
 			sessionId,
 			customInstructions,
+			summaryOutputTokens,
 		);
 		// Merge into single summary
 		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
@@ -1036,6 +1204,7 @@ export async function compact(
 			retry,
 			callbacks,
 			sessionId,
+			summaryOutputTokens,
 		);
 		summary = result.text;
 		summaryUsage = result.usage;
@@ -1074,18 +1243,21 @@ async function generateTurnPrefixSummary(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	customInstructions?: string,
+	maxTokens?: number,
 ): Promise<{ text: string; usage: Usage }> {
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
-	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	if (customInstructions) {
-		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const promptText = buildTurnPrefixSummaryPrompt(conversationText, customInstructions);
 
+	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+	if (maxTokens !== undefined) {
+		completionOptions.maxTokens = maxTokens;
+		completionOptions.maxTokensIncludesReasoning = true;
+	}
 	const response = await completeSummarization(
 		model,
 		buildSummarizationContext(promptText),
-		createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId),
+		completionOptions,
 		streamFn,
 		retry,
 		callbacks,
@@ -1099,8 +1271,9 @@ async function generateTurnPrefixSummary(
 		throw new Error("Turn prefix summarization attempted to call a tool");
 	}
 
-	return {
-		text: contentText(response.content),
-		usage: response.usage,
-	};
+	const textContent = contentText(response.content);
+	if (maxTokens !== undefined && !textContent.trim()) {
+		throw new Error("Turn prefix summarization returned an empty summary");
+	}
+	return { text: textContent, usage: response.usage };
 }

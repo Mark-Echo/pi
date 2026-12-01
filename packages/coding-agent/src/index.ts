@@ -17,6 +17,7 @@ export {
 	type AgentSessionConfig,
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
+	CONTEXT_BUDGET_EXHAUSTED_MESSAGE,
 	type ModelCycleResult,
 	type ParsedSkillBlock,
 	type PromptOptions,

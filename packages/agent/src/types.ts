@@ -179,6 +179,14 @@ export interface PrepareRequestContext {
 /** Replacement runtime state for the provider request being prepared. */
 export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
 
+/** 在转换为模型消息后检查预算，并允许用已持久化的上下文重建请求。 */
+export type PrepareModelContext = (
+	model: Model<Api>,
+	context: TranscriptContext,
+	replaceMessages: (messages: AgentMessage[], options?: { preview?: boolean }) => Promise<TranscriptContext>,
+	signal?: AbortSignal,
+) => Promise<TranscriptContext>;
+
 /**
  * Called immediately before every conversational provider request, including the first.
  * Pending messages have already been appended and emitted when this callback runs.
@@ -269,6 +277,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * replace the runtime values for this and later requests in the run. This hook does not poll queues.
 	 */
 	prepareRequest?: PrepareRequest;
+	prepareModelContext?: PrepareModelContext;
 
 	/**
 	 * Called after `turn_end` when the loop will continue, immediately before the next turn starts.
